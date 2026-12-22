@@ -12,7 +12,7 @@ Flask web app for participant onboarding, baseline setup, Qualtrics survey links
 - Dashboard provides Morning and Moment Qualtrics survey links
 - Dashboard shows weekly Morning completion and Moment response counts
 - Qualtrics webhook updates survey completion data
-- Baseline status refreshes automatically with polling and server-sent events
+- The baseline page checks for completion while visible, one request at a time. It backs off on failures and stops when the survey is complete.
 
 ### Tech Stack
 - Flask
@@ -42,9 +42,9 @@ tests/
 ### Important Routes
 - `GET/POST /` - Login
 - `GET/POST /baseline-info` - Baseline setup page
-- `POST /api/set-calendar-start-date` - Save participant-selected dashboard start date
+- `POST /api/user-exists` - Check the participant ID before login. Older pages can still use GET. Registration requires explicit confirmation.
 - `GET /baseline-status` - Baseline setup status JSON
-- `GET /baseline-status-stream` - Baseline setup status SSE stream
+- `GET /baseline-status-stream` - Short compatibility response for older pages
 - `GET /dashboard` - Participant dashboard
 - `GET /dashboard-status` - Dashboard status JSON
 - `POST /webhook/qualtrics` - Qualtrics webhook endpoint
@@ -87,7 +87,7 @@ Create the database before starting the app:
 CREATE DATABASE Health_Moment CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
-The app creates missing tables on startup. It also adds missing compatibility columns, including:
+For a new empty database only, configure the environment and run `flask --app app init-db` once. Starting a web worker never connects to MySQL, migrates tables or updates existing rows. Existing installations should already have these columns:
 - `users.start_date_central_time`
 - `users.screening_completed`
 - `users.baseline_completed`
@@ -103,12 +103,7 @@ For production, check schema before deploy:
 SHOW COLUMNS FROM users LIKE 'calendar_start_date';
 ```
 
-If the column is missing and the app DB user does not have `ALTER` permission, run:
-
-```sql
-ALTER TABLE users
-ADD COLUMN calendar_start_date BIGINT DEFAULT NULL;
-```
+Handle any missing columns in a separate, reviewed migration. This update requires no database changes for an existing deployment with these columns.
 
 ### Environment Variables
 Create `.env` in the project root:
@@ -138,10 +133,11 @@ http://127.0.0.1:5001
 ```
 
 ### Tests
-Run the dashboard week calculation tests:
+Run the offline login and baseline regression tests:
 
 ```bash
 python3 -m unittest discover -s tests
+node --test tests/test_frontend.cjs
 ```
 
 Run Python syntax checks:
@@ -152,9 +148,9 @@ python3 -m compileall app.py blueprints services models.py tests
 
 ### Deployment Notes
 - Back up the production database before deploy.
-- Confirm `users.calendar_start_date` exists or manually add it.
+- Confirm `users.calendar_start_date` exists.
 - If the app is deployed behind a reverse proxy or under a URL prefix, use Flask-generated URLs in templates. Do not hardcode root-relative API paths.
-- Baseline status SSE is process-local. Multi-worker deployments need shared pub/sub if real-time updates must work across workers.
+- Check `instance/health-moment-study.log` for worker startup, errors and slow requests. If the directory is unwritable, check the application server's standard error log. Keep this directory outside the public document root.
 - Morning and Moment completion depends on Qualtrics webhook delivery. If Dashboard does not update, check webhook logs and the `daily_responses` / `event_responses` tables first.
 
 ---
@@ -169,7 +165,7 @@ python3 -m compileall app.py blueprints services models.py tests
 - Dashboard 提供 Morning 和 Moment 的 Qualtrics 问卷链接
 - Dashboard 展示每周 Morning 完成情况和 Moment 提交次数
 - Qualtrics webhook 写入问卷完成数据
-- Baseline 页面通过轮询和 SSE 自动刷新状态
+- 基线页面可见时逐次轮询，失败后延长重试间隔，问卷完成后停止查询。
 
 ### 技术栈
 - Flask
@@ -199,9 +195,9 @@ tests/
 ### 重要路由
 - `GET/POST /` - 登录
 - `GET/POST /baseline-info` - Baseline setup 页面
-- `POST /api/set-calendar-start-date` - 保存用户选择的 Dashboard 起始日期
+- `POST /api/user-exists` - 登录前查询参与者编号，兼容旧版 GET。注册需要用户确认。
 - `GET /baseline-status` - Baseline setup 状态 JSON
-- `GET /baseline-status-stream` - Baseline setup 状态 SSE stream
+- `GET /baseline-status-stream` - 供旧页面使用的短响应
 - `GET /dashboard` - 用户 Dashboard
 - `GET /dashboard-status` - Dashboard 状态 JSON
 - `POST /webhook/qualtrics` - Qualtrics webhook endpoint
@@ -244,7 +240,7 @@ tests/
 CREATE DATABASE Health_Moment CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
-应用启动时会自动创建缺失的表，也会补齐兼容字段，包括：
+只有新建空数据库时才需要在配置环境变量后运行一次 `flask --app app init-db`。应用进程启动时不会连接 MySQL、修改表结构或回填数据。现有部署应已包含以下字段。
 - `users.start_date_central_time`
 - `users.screening_completed`
 - `users.baseline_completed`
@@ -260,12 +256,7 @@ CREATE DATABASE Health_Moment CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 SHOW COLUMNS FROM users LIKE 'calendar_start_date';
 ```
 
-如果字段不存在，且线上应用数据库账号没有 `ALTER` 权限，手动执行：
-
-```sql
-ALTER TABLE users
-ADD COLUMN calendar_start_date BIGINT DEFAULT NULL;
-```
+如果字段缺失，请单独评审迁移方案。具备这些字段的现有部署无需执行数据库变更。
 
 ### 环境变量
 在项目根目录创建 `.env`：
@@ -295,10 +286,11 @@ http://127.0.0.1:5001
 ```
 
 ### 测试
-运行 Dashboard week 计算测试：
+运行登录和基线状态离线回归测试
 
 ```bash
 python3 -m unittest discover -s tests
+node --test tests/test_frontend.cjs
 ```
 
 运行 Python 语法检查：
@@ -309,7 +301,7 @@ python3 -m compileall app.py blueprints services models.py tests
 
 ### 部署注意事项
 - 部署前备份生产数据库。
-- 确认 `users.calendar_start_date` 存在，或提前手动添加。
+- 确认 `users.calendar_start_date` 存在。
 - 如果应用在反向代理后面，或部署在 URL prefix 下，模板里应使用 Flask 生成的 URL，不要硬编码根路径 API。
-- Baseline 状态 SSE 是进程内的。多 worker 部署如果需要跨 worker 实时更新，需要共享 pub/sub。
+- 在 `instance/health-moment-study.log` 查看进程启动、异常和慢请求记录。如果目录不可写，请查看应用服务器的标准错误日志。请确保该目录位于网站公开目录之外。
 - Morning 和 Moment 完成状态依赖 Qualtrics webhook 投递。Dashboard 不更新时，先检查 webhook 日志和 `daily_responses` / `event_responses` 表。

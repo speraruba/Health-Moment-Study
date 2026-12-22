@@ -18,6 +18,7 @@ def get_db_connection():
         password=os.getenv('DB_PASSWORD', 'root'),
         database=os.getenv('DB_NAME', 'Health_Moment'),
         port=int(os.getenv('DB_PORT', '3306')),
+        connection_timeout=8,
         use_unicode=True,
         auth_plugin=os.getenv('DB_AUTH_PLUGIN', 'mysql_native_password'),
         charset=os.getenv('DB_CHARSET', 'utf8mb4'),
@@ -101,80 +102,6 @@ def initialize_database():
         ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """
     )
-
-
-def ensure_users_completion_columns():
-    columns = fetch_all("SHOW COLUMNS FROM users")
-    existing_columns = {column['Field'] for column in columns}
-
-    if 'screening_completed' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN screening_completed BOOLEAN NOT NULL DEFAULT 0"
-        )
-    if 'baseline_completed' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN baseline_completed BOOLEAN NOT NULL DEFAULT 0"
-        )
-    if 'screening_id' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN screening_id VARCHAR(100) DEFAULT NULL"
-        )
-    if 'baseline_id' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN baseline_id VARCHAR(100) DEFAULT NULL"
-        )
-    if 'start_date_central_time' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN start_date_central_time VARCHAR(19) DEFAULT NULL"
-        )
-    else:
-        type_info = next(
-            (column for column in columns if column['Field'] == 'start_date_central_time'),
-            None,
-        )
-        if type_info and str(type_info.get('Type', '')).lower() != 'varchar(19)':
-            execute(
-                "ALTER TABLE users MODIFY COLUMN start_date_central_time VARCHAR(19) DEFAULT NULL"
-            )
-    if 'calendar_start_date' not in existing_columns:
-        execute(
-            "ALTER TABLE users ADD COLUMN calendar_start_date BIGINT DEFAULT NULL"
-        )
-
-    rows = fetch_all("SELECT user_id, start_date FROM users")
-    for row in rows:
-        central_date = central_datetime_string(row['start_date'])
-        execute(
-            "UPDATE users SET start_date_central_time = %s WHERE user_id = %s",
-            (central_date, row['user_id']),
-        )
-
-
-def ensure_response_central_time_columns():
-    for table_name in ("daily_responses", "event_responses"):
-        columns = fetch_all(f"SHOW COLUMNS FROM {table_name}")
-        existing_columns = {column['Field'] for column in columns}
-        if 'central_time' not in existing_columns:
-            execute(
-                f"ALTER TABLE {table_name} ADD COLUMN central_time VARCHAR(19) DEFAULT NULL"
-            )
-        else:
-            type_info = next(
-                (column for column in columns if column['Field'] == 'central_time'),
-                None,
-            )
-            if type_info and str(type_info.get('Type', '')).lower() != 'varchar(19)':
-                execute(
-                    f"ALTER TABLE {table_name} MODIFY COLUMN central_time VARCHAR(19) DEFAULT NULL"
-                )
-
-        rows = fetch_all(f"SELECT id, timestamp FROM {table_name}")
-        for row in rows:
-            central_date = central_datetime_string(row['timestamp'])
-            execute(
-                f"UPDATE {table_name} SET central_time = %s WHERE id = %s",
-                (central_date, row['id']),
-            )
 
 
 def get_user_by_id(user_id):

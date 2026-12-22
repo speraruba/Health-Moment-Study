@@ -1,6 +1,3 @@
-import json
-import logging
-import queue
 from datetime import datetime
 
 from flask import (
@@ -11,12 +8,12 @@ from flask import (
     render_template,
     request,
     session,
-    stream_with_context,
     url_for,
 )
+from mysql.connector import Error as MySQLError
 
 from services.db_service import get_or_create_user, get_user_by_id, update_username, update_calendar_start_date
-from services.realtime_service import subscribe_user, unsubscribe_user
+from services.diagnostics import record_exception
 from services.session_service import (
     build_baseline_status_payload,
     establish_existing_user_session,
@@ -26,7 +23,6 @@ from services.time_service import central_date_string, central_date_to_utc_times
 
 
 bp = Blueprint('auth', __name__)
-logger = logging.getLogger(__name__)
 
 
 @bp.route('/', methods=['GET', 'POST'])
@@ -53,6 +49,8 @@ def login():
                 else:
                     establish_existing_user_session(user)
                     return redirect(url_for('dashboard.dashboard'))
+            elif request.form.get('confirm_create') != '1':
+                error = "Please check your participant ID and log in again to confirm registration."
             else:
                 user = get_or_create_user(user_id, username_input_lower)
                 if user.username.lower() != username_input_lower:
@@ -65,9 +63,11 @@ def login():
     return render_template('login.html', error=error)
 
 
-@bp.route('/api/user-exists')
+@bp.route('/api/user-exists', methods=['GET', 'POST'])
 def user_exists():
-    user_id = request.args.get('user_id', '').strip()
+    # Accept GET only for login pages opened before the update.
+    fields = request.form if request.method == 'POST' else request.args
+    user_id = fields.get('user_id', '').strip()
     if not user_id:
         return jsonify({"error": "user_id is required"}), 400
 
@@ -130,8 +130,8 @@ def baseline_info():
                 else:
                     try:
                         user = update_calendar_start_date(current_uid, calendar_start_date)
-                    except Exception:
-                        logger.exception("Failed to save calendar start date for user_id=%s", current_uid)
+                    except MySQLError as exc:
+                        record_exception(exc)
                         error = "Failed to save calendar start date. Please try again."
                     else:
                         if user and user.calendar_start_date:
@@ -174,44 +174,6 @@ def baseline_status_stream():
     if 'user_id' not in session:
         return jsonify({"error": "Unauthorized"}), 401
 
-    current_uid = session['user_id']
-    user = get_user_by_id(current_uid)
-    if not user:
-        return jsonify({"error": "User not found"}), 404
-
-    sync_pending_baseline_session(user)
-    initial_payload = build_baseline_status_payload(user)
-
-    def event_stream():
-        q = subscribe_user(current_uid)
-        last_payload = initial_payload
-        try:
-            yield f"event: status\ndata: {json.dumps(initial_payload)}\n\n"
-            while True:
-                try:
-                    data = q.get(timeout=3)
-                except queue.Empty:
-                    refreshed_user = get_user_by_id(current_uid)
-                    if not refreshed_user:
-                        yield "event: status\ndata: " + json.dumps({"reload": True}) + "\n\n"
-                        return
-
-                    sync_pending_baseline_session(refreshed_user)
-                    refreshed_payload = build_baseline_status_payload(refreshed_user)
-                    if refreshed_payload != last_payload:
-                        last_payload = refreshed_payload
-                        yield f"event: status\ndata: {json.dumps(refreshed_payload)}\n\n"
-                        continue
-
-                    yield ": keep-alive\n\n"
-                    continue
-                last_payload = json.loads(data)
-                yield f"event: status\ndata: {data}\n\n"
-        finally:
-            unsubscribe_user(current_uid, q)
-
-    headers = {
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    }
-    return Response(stream_with_context(event_stream()), headers=headers, mimetype="text/event-stream")
+    # Older pages still poll independently and reopen a CLOSED EventSource.
+    # Tell the browser to wait before reconnecting, without pinning a worker.
+    return Response("retry: 60000\n\n", mimetype="text/event-stream")

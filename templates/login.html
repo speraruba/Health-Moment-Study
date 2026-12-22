@@ -16,14 +16,11 @@
         </p> -->
     </div>
 
-    {% if error %}
-        <div class="error-msg">
-            {{ error }}
-        </div>
-    {% endif %}
+    <div id="login-error" class="error-msg" role="alert" {% if not error %}hidden{% endif %}>{{ error or '' }}</div>
 
     <div class="login-layout">
         <form method="POST" class="form-container" id="login-form">
+            <input type="hidden" name="confirm_create" id="confirm-create" value="">
             <div class="input-group">
                 <label for="username">Name</label>
                 <input type="text" id="username" name="username" required autofocus>
@@ -55,29 +52,31 @@
     const usernameInput = document.getElementById('username');
     const userIdInput = document.getElementById('user_id');
     const submitBtn = document.getElementById('login-submit-btn');
+    const errorMessage = document.getElementById('login-error');
     const modal = document.getElementById('new-user-modal');
     const cancelBtn = document.getElementById('cancel-create-user');
     const confirmBtn = document.getElementById('confirm-create-user');
+    const confirmCreate = document.getElementById('confirm-create');
     const userExistsUrl = {{ url_for('auth.user_exists') | tojson }};
-    let bypassCheck = false;
-    let checkingUser = false;
-    modal.hidden = true;
+    let activeCheck = null;
+    let checkedId = null;
 
-    function setCheckingState(isChecking) {
-        checkingUser = isChecking;
-        submitBtn.disabled = isChecking;
-        confirmBtn.disabled = isChecking;
+    function setLocked(locked) {
+        usernameInput.readOnly = locked;
+        userIdInput.readOnly = locked;
+        submitBtn.disabled = locked;
     }
 
-    function submitWithBypass() {
-        bypassCheck = true;
-        form.requestSubmit();
+    function showError(message) {
+        resetFormState();
+        errorMessage.textContent = message;
+        errorMessage.hidden = false;
     }
 
     function openModal() {
         modal.hidden = false;
         document.body.classList.add('modal-open');
-        confirmBtn.focus();
+        cancelBtn.focus();
     }
 
     function closeModal() {
@@ -86,9 +85,25 @@
     }
 
     function resetFormState() {
-        bypassCheck = false;
-        setCheckingState(false);
+        if (activeCheck) activeCheck.abort();
+        activeCheck = null;
+        checkedId = null;
+        confirmCreate.value = '';
+        setLocked(false);
+        submitBtn.textContent = 'Log In';
         closeModal();
+    }
+
+    function submitCheckedUser(createUser) {
+        if (!checkedId || checkedId !== userIdInput.value.trim()) {
+            showError('Please check your participant ID and try again.');
+            return;
+        }
+        checkedId = null;
+        confirmCreate.value = createUser ? '1' : '';
+        closeModal();
+        submitBtn.textContent = 'Logging in…';
+        form.submit();
     }
 
     function resetAfterCancel() {
@@ -97,59 +112,50 @@
     }
 
     form.addEventListener('submit', async function (event) {
-        if (bypassCheck) {
-            return;
-        }
-
-        if (checkingUser) {
-            event.preventDefault();
-            return;
-        }
-
         event.preventDefault();
-
-        if (!form.reportValidity()) {
-            return;
-        }
+        if (submitBtn.disabled || !form.reportValidity()) return;
 
         const userId = userIdInput.value.trim();
-        if (!userId) {
+        if (!userId || !usernameInput.value.trim()) {
+            showError('Name and Participant ID are required.');
             return;
         }
 
+        errorMessage.hidden = true;
+        setLocked(true);
+        submitBtn.textContent = 'Checking ID…';
+        const controller = new AbortController();
+        activeCheck = controller;
+        const timeout = window.setTimeout(() => controller.abort(), 12000);
         try {
-            setCheckingState(true);
-            const requestUrl = new URL(userExistsUrl, window.location.origin);
-            requestUrl.searchParams.set('user_id', userId);
-            requestUrl.searchParams.set('_ts', Date.now().toString());
-            const res = await fetch(requestUrl.toString(), {
-                method: 'GET',
+            const res = await fetch(userExistsUrl, {
+                method: 'POST',
+                body: new URLSearchParams({ user_id: userId }),
                 cache: 'no-store',
+                signal: controller.signal,
                 headers: { 'Accept': 'application/json' }
             });
-
-            if (!res.ok) {
-                openModal();
-                return;
-            }
-
+            if (!res.ok) throw new Error('ID check failed');
             const data = await res.json();
-            if (data && data.exists === true) {
-                submitWithBypass();
-                return;
+            if (activeCheck !== controller) return;
+            if (controller.signal.aborted || !data || typeof data.exists !== 'boolean') {
+                throw new Error('Invalid ID check');
             }
-
-            openModal();
-        } catch (e) {
-            openModal();
+            checkedId = userId;
+            if (data.exists) submitCheckedUser(false);
+            else openModal();
+        } catch {
+            if (activeCheck === controller) {
+                showError('We couldn’t check your participant ID. Please try logging in again.');
+            }
         } finally {
-            setCheckingState(false);
+            window.clearTimeout(timeout);
+            if (activeCheck === controller) activeCheck = null;
         }
     });
 
     confirmBtn.addEventListener('click', function () {
-        closeModal();
-        submitWithBypass();
+        if (!modal.hidden) submitCheckedUser(true);
     });
 
     cancelBtn.addEventListener('click', resetAfterCancel);
@@ -166,11 +172,9 @@
         }
     });
 
+    window.addEventListener('pagehide', resetFormState);
     window.addEventListener('pageshow', function (event) {
-        if (!event.persisted) {
-            return;
-        }
-        resetFormState();
+        if (event.persisted) resetFormState();
     });
 })();
 </script>

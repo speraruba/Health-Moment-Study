@@ -7,9 +7,7 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
 </head>
 
-<body class="page-baseline"
-      data-baseline-status-url="{{ url_for('auth.baseline_status') }}"
-      data-baseline-status-stream-url="{{ url_for('auth.baseline_status_stream') }}">
+<body class="page-baseline" data-baseline-status-url="{{ url_for('auth.baseline_status') }}">
 <div class="container">
     <header class="baseline-header">
         <div>
@@ -73,7 +71,10 @@
 
     <form method="POST" id="baseline-form" class="baseline-actions">
         <input type="hidden" name="calendar_start_date" id="calendar-start-date-value" value="{{ selected_calendar_date }}">
-        <p class="baseline-note">Survey status updates automatically.</p>
+        <p class="baseline-note" role="status">
+            <span id="status-note">Survey status updates automatically.</span>
+            <a href="{{ url_for('auth.login') }}" id="login-again" hidden>Log in again</a>
+        </p>
         <button type="submit" class="submit-btn {% if baseline_done and selected_calendar_date %}enabled{% endif %}" id="continue-btn" {% if not (baseline_done and selected_calendar_date) %}disabled{% endif %}>
             Continue to Dashboard
         </button>
@@ -90,9 +91,13 @@
     const calendarStartDateValue = document.getElementById('calendar-start-date-value');
     const dateStatusPill = document.getElementById('date-status-pill');
     const baselineStatusUrl = pageBody.dataset.baselineStatusUrl;
-    const baselineStatusStreamUrl = pageBody.dataset.baselineStatusStreamUrl;
-    let stream = null;
+    const statusNote = document.getElementById('status-note');
+    const loginAgain = document.getElementById('login-again');
+    const normalDelay = 5000;
+    let pollDelay = normalDelay;
     let statusPollTimer = null;
+    let activePoll = null;
+    let sessionExpired = false;
     let selectedCalendarDate = calendarStartDateSelect.dataset.selectedDate || null;
 
     function setStatus(el, done) {
@@ -124,7 +129,7 @@
 
     function updateContinueButtonState() {
         const isBaselineCompleted = baselineStatus.classList.contains('status-done');
-        setContinueEnabled(isBaselineCompleted && !!selectedCalendarDate);
+        setContinueEnabled(!sessionExpired && isBaselineCompleted && !!selectedCalendarDate);
     }
 
     function generateDateOptions() {
@@ -184,54 +189,62 @@
         }
     }
 
-    function applyStatusUpdate(data) {
-        if (!data) return;
-        if (data.reload) {
-            window.location.reload();
-            return;
-        }
-        setStatus(baselineStatus, !!data.baseline_completed);
-        setSurveyLinkState(baselineLink, !!data.baseline_completed);
-        updateContinueButtonState();
+    function pausePolling() {
+        window.clearTimeout(statusPollTimer);
+        if (activePoll) activePoll.abort();
+        activePoll = null;
     }
 
-    async function bootstrapStatus() {
+    function schedulePoll(delay) {
+        window.clearTimeout(statusPollTimer);
+        if (document.hidden || activePoll || sessionExpired || baselineStatus.classList.contains('status-done')) return;
+        statusPollTimer = window.setTimeout(checkStatus, delay);
+    }
+
+    async function checkStatus() {
+        if (document.hidden || activePoll || sessionExpired) return;
+        const controller = new AbortController();
+        activePoll = controller;
+        const timeout = window.setTimeout(() => controller.abort(), 12000);
         try {
             const response = await fetch(baselineStatusUrl, {
                 headers: { 'Accept': 'application/json' },
+                signal: controller.signal,
                 cache: 'no-store'
             });
-            if (response.status === 401 || response.status === 404) {
-                window.location.reload();
+            // Empty or HTML 404s from the host are transient, not a missing participant.
+            const data = response.status === 401 ? null : await response.json();
+            if (activePoll !== controller) return;
+            if (controller.signal.aborted) throw new Error('Status check timed out');
+            if (response.status === 401 || (response.status === 404 && data?.error)) {
+                sessionExpired = true;
+                statusNote.textContent = 'Please log in again to check your survey status.';
+                loginAgain.hidden = false;
+                setSurveyLinkState(baselineLink, true);
+                updateContinueButtonState();
                 return;
             }
-            if (!response.ok) return;
-            const data = await response.json();
-            applyStatusUpdate(data);
-        } catch (e) {
-            // Ignore transient bootstrap failures.
-        }
-    }
-
-    function connectStream() {
-        if (stream) stream.close();
-        stream = new EventSource(baselineStatusStreamUrl);
-        stream.addEventListener('status', (event) => {
-            try {
-                const data = JSON.parse(event.data);
-                applyStatusUpdate(data);
-            } catch (e) {
-                // Ignore malformed updates.
+            if (!response.ok || typeof data?.baseline_completed !== 'boolean') {
+                throw new Error('Invalid survey status');
             }
-        });
-        stream.addEventListener('error', () => {
-            if (stream && stream.readyState === EventSource.CLOSED) connectStream();
-        });
-    }
-
-    function startStatusPolling() {
-        if (statusPollTimer) window.clearInterval(statusPollTimer);
-        statusPollTimer = window.setInterval(bootstrapStatus, 5000);
+            if (pollDelay !== normalDelay) statusNote.textContent = 'Survey status updates automatically.';
+            pollDelay = normalDelay;
+            setStatus(baselineStatus, data.baseline_completed);
+            setSurveyLinkState(baselineLink, data.baseline_completed);
+            updateContinueButtonState();
+        } catch {
+            if (activePoll !== controller) return;
+            if (pollDelay === normalDelay) {
+                statusNote.textContent = 'We couldn’t refresh your survey status. We’ll retry automatically.';
+            }
+            pollDelay = Math.min(pollDelay * 2, 60000);
+        } finally {
+            window.clearTimeout(timeout);
+            if (activePoll === controller) {
+                activePoll = null;
+                schedulePoll(pollDelay);
+            }
+        }
     }
 
     populateDateSelect();
@@ -244,9 +257,15 @@
         updateContinueButtonState();
     });
 
-    bootstrapStatus();
-    connectStream();
-    startStatusPolling();
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) pausePolling();
+        else schedulePoll(0);
+    });
+    window.addEventListener('pagehide', pausePolling);
+    window.addEventListener('pageshow', (event) => {
+        if (event.persisted) schedulePoll(0);
+    });
+    schedulePoll(normalDelay);
 })();
 </script>
 </body>
